@@ -4,6 +4,7 @@
 .piolibdeps/
 .platformio/
 .vscode/
+managed_components/
 *.elf
 *.bin
 *.hex
