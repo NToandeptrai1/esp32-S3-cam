@@ -174,7 +174,8 @@ static void init_and_print_camera(void)
     }
 
     s->set_hmirror(s, 1);     // mirror horizontal
-    s->set_quality(s, 4);     // JPEG quality 4 (0..63, lower = better quality)
+    s->set_quality(s, 12);    // JPEG quality 12 (0..63, lower = better but larger)
+    s->set_framesize(s, FRAMESIZE_HVGA);  // 480x320 - balanced quality/size
 
     ESP_LOGI(TAG, "Camera PID=0x%04X VER=0x%02X (%s)",
              s->id.PID, s->id.VER, camera_sensor_name(s->id.PID));
@@ -241,20 +242,43 @@ static void send_frame(camera_fb_t *fb)
         "\r\n";
     const char *suffix_fmt = "\r\n--%s--\r\n";
 
-    size_t prefix_len = strlen(prefix_fmt) + strlen(boundary) - 2; // %s replaced
-    size_t suffix_len = strlen(suffix_fmt) + strlen(boundary) - 2;
+    // Calculate actual size needed using snprintf with NULL buffer
+    int prefix_len = snprintf(NULL, 0, prefix_fmt, boundary);
+    int suffix_len = snprintf(NULL, 0, suffix_fmt, boundary);
+
+    if (prefix_len < 0 || suffix_len < 0) {
+        ESP_LOGE(TAG, "snprintf failed to calculate sizes");
+        return;
+    }
+
+    // HTTP body doesn't need null terminators, but we allocate extra space for safety
     size_t body_len = prefix_len + fb->len + suffix_len;
 
-    char *body = malloc(body_len);
+    // Allocate with extra space for temporary null terminators during snprintf
+    char *body = malloc(body_len + 2);  // +2 for safety margin
     if (!body) {
         ESP_LOGE(TAG, "Malloc body failed len=%u", (unsigned)body_len);
         return;
     }
 
-    int n = snprintf(body, prefix_len + 1, prefix_fmt, boundary);
+    // Build prefix
+    int n = sprintf(body, prefix_fmt, boundary);
+    if (n != prefix_len) {
+        ESP_LOGE(TAG, "Prefix sprintf mismatch: expected %d, got %d", prefix_len, n);
+        free(body);
+        return;
+    }
+
+    // Copy image data
     memcpy(body + n, fb->buf, fb->len);
-    int m = snprintf(body + n + fb->len, suffix_len + 1, suffix_fmt, boundary);
-    (void)m;
+
+    // Build suffix
+    int m = sprintf(body + n + fb->len, suffix_fmt, boundary);
+    if (m != suffix_len) {
+        ESP_LOGE(TAG, "Suffix sprintf mismatch: expected %d, got %d", suffix_len, m);
+        free(body);
+        return;
+    }
 
     esp_http_client_config_t cfg = {
         .url = url,
@@ -299,8 +323,11 @@ static void update_latest_frame(const camera_fb_t *fb)
     }
 }
 
-static void capture_loop(void)
+static void capture_task(void *pvParameter)
 {
+    (void)pvParameter;
+    ESP_LOGI(TAG, "Capture task started");
+
     while (true) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) {
@@ -323,5 +350,19 @@ void app_main(void)
     s_latest_mutex = xSemaphoreCreateMutex();
     start_http_server();
     turn_on_led_white();
-    capture_loop();
+
+    // Create capture task with 8KB stack to avoid stack overflow
+    BaseType_t ret = xTaskCreate(
+        capture_task,
+        "capture",
+        8192,  // 8KB stack size
+        NULL,
+        5,     // Priority
+        NULL
+    );
+    if (ret != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create capture task");
+    } else {
+        ESP_LOGI(TAG, "Capture task created successfully");
+    }
 }
