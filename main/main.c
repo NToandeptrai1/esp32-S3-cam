@@ -1,5 +1,6 @@
 #include "goouuu_board.h"
 #include "goouuu_camera.h"
+#include "app_config.h"
 
 #include "esp_camera.h"
 #include "esp_err.h"
@@ -25,11 +26,21 @@
 
 static const char *TAG = "app";
 
-static const char *ssid = "iMES";
-static const char *password = "Imes@2025";
-static const char *serverHost = "http://103.249.117.210:3340";
-static const int cameraId = 1;
-// static const bool saveImg = false;
+#ifndef DEFAULT_WIFI_SSID
+#define DEFAULT_WIFI_SSID "iMES"
+#endif
+#ifndef DEFAULT_WIFI_PASSWORD
+#define DEFAULT_WIFI_PASSWORD "Imes@2025"
+#endif
+#ifndef DEFAULT_SERVER_HOST
+#define DEFAULT_SERVER_HOST "http://103.249.117.210:3340"
+#endif
+#ifndef DEFAULT_CAMERA_ID
+#define DEFAULT_CAMERA_ID 1
+#endif
+
+static const char *serverHost = DEFAULT_SERVER_HOST;
+static const int cameraId = DEFAULT_CAMERA_ID;
 static const int captureIntervalMs = 1000;
 
 static EventGroupHandle_t s_wifi_event_group;
@@ -37,6 +48,10 @@ static const int WIFI_CONNECTED_BIT = BIT0;
 static SemaphoreHandle_t s_latest_mutex;
 static uint8_t *s_latest_buf = NULL;
 static size_t s_latest_len = 0;
+static bool s_config_valid = false;
+static bool s_using_fallback = false;
+static bool s_has_token = false;
+static app_config_t s_app_cfg;
 
 static rmt_channel_handle_t s_led_chan = NULL;
 static rmt_encoder_handle_t s_led_encoder = NULL;
@@ -94,6 +109,73 @@ static void init_nvs(void)
     ESP_ERROR_CHECK(err);
 }
 
+static size_t safe_strlen_limit(const char *str, size_t max_len)
+{
+    if (!str) return 0;
+    size_t len = 0;
+    while (len < max_len && str[len] != '\0') {
+        len++;
+    }
+    return len;
+}
+
+static bool factory_reset_button_pressed(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask = 1ULL << GOOUUU_GPIO_BOOT,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+    vTaskDelay(pdMS_TO_TICKS(10)); // allow level to settle
+    return gpio_get_level(GOOUUU_GPIO_BOOT) == 0;
+}
+
+static void handle_factory_reset(void)
+{
+    if (factory_reset_button_pressed()) {
+        ESP_LOGW(TAG, "Factory reset requested via BOOT button, clearing stored config");
+        esp_err_t err = app_config_clear();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to clear config: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+static void load_config_or_defaults(void)
+{
+    app_config_state_t state = APP_CONFIG_STATE_EMPTY;
+    esp_err_t err = app_config_load(&s_app_cfg, &state);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Config load error: %s", esp_err_to_name(err));
+        app_config_set_defaults(&s_app_cfg);
+    }
+    size_t ssid_len = safe_strlen_limit(s_app_cfg.ssid, sizeof(s_app_cfg.ssid));
+    size_t pass_len = safe_strlen_limit(s_app_cfg.password, sizeof(s_app_cfg.password));
+    s_has_token = safe_strlen_limit(s_app_cfg.token, sizeof(s_app_cfg.token)) > 0;
+
+    if (state == APP_CONFIG_STATE_VALID && ssid_len > 0) {
+        s_config_valid = true;
+        s_using_fallback = false;
+    } else {
+        s_config_valid = false;
+        s_using_fallback = true;
+        memset(&s_app_cfg, 0, sizeof(s_app_cfg));
+        strncpy(s_app_cfg.ssid, DEFAULT_WIFI_SSID, sizeof(s_app_cfg.ssid) - 1);
+        strncpy(s_app_cfg.password, DEFAULT_WIFI_PASSWORD, sizeof(s_app_cfg.password) - 1);
+        s_app_cfg.version = APP_CONFIG_VERSION;
+        s_app_cfg.magic = 0; // not marked as configured
+        s_has_token = false;
+        if (state == APP_CONFIG_STATE_MIGRATE) {
+            ESP_LOGW(TAG, "Stored config schema mismatch; using built-in defaults");
+        } else {
+            ESP_LOGW(TAG, "No stored WiFi config; using built-in defaults");
+        }
+    }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
@@ -105,8 +187,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     }
 }
 
-static void wifi_init_sta(void)
+static void wifi_init_sta(const char *wifi_ssid, const char *wifi_password)
 {
+    if (!wifi_ssid || wifi_ssid[0] == '\0') {
+        ESP_LOGE(TAG, "Cannot connect: SSID not set");
+        return;
+    }
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
@@ -115,8 +201,8 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
     wifi_config_t wifi_config = { 0 };
-    memcpy(wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid));
-    memcpy(wifi_config.sta.password, password, sizeof(wifi_config.sta.password));
+    strncpy((char *)wifi_config.sta.ssid, wifi_ssid, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, wifi_password ? wifi_password : "", sizeof(wifi_config.sta.password) - 1);
     wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
 
     s_wifi_event_group = xEventGroupCreate();
@@ -127,7 +213,7 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "Connecting to WiFi SSID:%s", ssid);
+    ESP_LOGI(TAG, "Connecting to WiFi (using %s credentials)", s_config_valid ? "stored" : "default");
     xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
     ESP_LOGI(TAG, "WiFi connected");
 }
@@ -295,6 +381,13 @@ static void send_frame(camera_fb_t *fb)
     snprintf(content_type, sizeof(content_type), "multipart/form-data; boundary=%s", boundary);
     esp_http_client_set_header(client, "Content-Type", content_type);
     esp_http_client_set_header(client, "Accept", "application/json");
+    if (s_has_token) {
+        char auth[128];
+        int auth_len = snprintf(auth, sizeof(auth), "Bearer %s", s_app_cfg.token);
+        if (auth_len > 0 && auth_len < (int)sizeof(auth)) {
+            esp_http_client_set_header(client, "Authorization", auth);
+        }
+    }
     esp_http_client_set_post_field(client, body, body_len);
 
     esp_err_t err = esp_http_client_perform(client);
@@ -344,7 +437,9 @@ static void capture_task(void *pvParameter)
 void app_main(void)
 {
     init_nvs();
-    wifi_init_sta();
+    handle_factory_reset();
+    load_config_or_defaults();
+    wifi_init_sta(s_app_cfg.ssid, s_app_cfg.password);
     print_wifi_mac();
     init_and_print_camera();
     s_latest_mutex = xSemaphoreCreateMutex();
