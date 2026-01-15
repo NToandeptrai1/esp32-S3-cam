@@ -1,6 +1,10 @@
 #include "goouuu_board.h"
 #include "goouuu_camera.h"
 #include "app_config.h"
+#include "led_status.h"
+#include "wifi_manager.h"
+#include "provisioning.h"
+#include "mqtt_app.h"
 
 #include "esp_camera.h"
 #include "esp_err.h"
@@ -8,97 +12,170 @@
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "esp_psram.h"
-#include "esp_event.h"
-#include "esp_netif.h"
-#include "esp_wifi.h"
 #include "esp_http_client.h"
 #include "esp_http_server.h"
+#include "esp_crt_bundle.h"
 #include "driver/gpio.h"
-#include "driver/rmt_tx.h"
-#include "led_strip_encoder.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/event_groups.h"
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include "nvs_flash.h"
+#include "mqtt_client.h"
 
 static const char *TAG = "app";
 
-#ifndef DEFAULT_WIFI_SSID
-#define DEFAULT_WIFI_SSID "iMES"
-#endif
-#ifndef DEFAULT_WIFI_PASSWORD
-#define DEFAULT_WIFI_PASSWORD "Imes@2025"
-#endif
-#ifndef DEFAULT_SERVER_HOST
-#define DEFAULT_SERVER_HOST "http://103.249.117.210:3340"
-#endif
-#ifndef DEFAULT_CAMERA_ID
-#define DEFAULT_CAMERA_ID 1
-#endif
-
-static const char *serverHost = DEFAULT_SERVER_HOST;
-static const int cameraId = DEFAULT_CAMERA_ID;
+static const char *serverHost = "http://103.249.117.210:3340";
+static const int cameraId = 1;
 static const int captureIntervalMs = 1000;
+static const char *DEFAULT_PROV_KEY = "qpkqf0hvt4mj608l9vlm";
+static const char *DEFAULT_PROV_SECRET = "b4otyfgxt7pt4w6smvhj";
 
-static EventGroupHandle_t s_wifi_event_group;
-static const int WIFI_CONNECTED_BIT = BIT0;
 static SemaphoreHandle_t s_latest_mutex;
 static uint8_t *s_latest_buf = NULL;
 static size_t s_latest_len = 0;
 static bool s_config_valid = false;
-static bool s_using_fallback = false;
 static bool s_has_token = false;
+static bool s_has_prov_creds = false;
 static app_config_t s_app_cfg;
-
-static rmt_channel_handle_t s_led_chan = NULL;
-static rmt_encoder_handle_t s_led_encoder = NULL;
-static rmt_transmit_config_t s_led_tx_cfg = { .loop_count = 0 };
-static bool s_led_ready = false;
-
-static void status_led_init(void)
-{
-    if (s_led_ready) {
-        return;
-    }
-    const uint32_t resolution = 10 * 1000 * 1000; // 10MHz
-    rmt_tx_channel_config_t tx_conf = {
-        .clk_src = RMT_CLK_SRC_DEFAULT,
-        .gpio_num = GOOUUU_GPIO_RGB,
-        .mem_block_symbols = 64,
-        .resolution_hz = resolution,
-        .trans_queue_depth = 4,
-    };
-    ESP_ERROR_CHECK(rmt_new_tx_channel(&tx_conf, &s_led_chan));
-    led_strip_encoder_config_t enc_conf = {
-        .resolution = resolution,
-    };
-    ESP_ERROR_CHECK(rmt_new_led_strip_encoder(&enc_conf, &s_led_encoder));
-    ESP_ERROR_CHECK(rmt_enable(s_led_chan));
-    s_led_ready = true;
-}
-
-static void status_led_set_rgb(uint8_t r, uint8_t g, uint8_t b)
-{
-    if (!s_led_ready) {
-        status_led_init();
-    }
-    uint8_t grb[3] = { g, r, b }; // WS2812 expects GRB order
-    esp_err_t err = rmt_transmit(s_led_chan, s_led_encoder, grb, sizeof(grb), &s_led_tx_cfg);
-    if (err == ESP_OK) {
-        rmt_tx_wait_all_done(s_led_chan, pdMS_TO_TICKS(100));
-    } else {
-        ESP_LOGW(TAG, "LED transmit failed: %s", esp_err_to_name(err));
-    }
-}
+static int s_http_fail_streak = 0;
+static const int s_http_fail_threshold = 3;
+static bool s_net_error = false;
+static bool s_led_error_toggle = false;
 
 static void turn_on_led_white(void)
 {
-    status_led_set_rgb(32, 32, 32); // soft white
+    led_status_white();
 }
 
+static bool parse_token_from_response(const char *resp, char *out_token, size_t out_len)
+{
+    if (!resp || !out_token || out_len == 0) return false;
+    const char *keys[] = { "credentialsValue", "accessToken" };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        const char *p = strstr(resp, keys[i]);
+        if (!p) continue;
+        p = strchr(p, ':');
+        if (!p) continue;
+        p++;
+        while (*p && (*p == ' ' || *p == '\"')) p++;
+        const char *end = p;
+        while (*end && *end != '\"' && *end != '\n' && *end != '\r') end++;
+        size_t len = end - p;
+        if (len > 0 && len < out_len) {
+            memcpy(out_token, p, len);
+            out_token[len] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool tb_provision_and_store(void)
+{
+    if (!s_has_prov_creds) {
+        ESP_LOGW(TAG, "No provisioning credentials configured");
+        return false;
+    }
+    char dev_name[48];
+    uint8_t mac[6] = { 0 };
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        snprintf(dev_name, sizeof(dev_name), "cam-unknown");
+    } else {
+        // Use MAC (uppercase, hex) as deviceName
+        snprintf(dev_name, sizeof(dev_name), "cam-%02X%02X%02X%02X%02X%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+
+
+    // HTTP provisioning
+    const char *url = "https://tcm-iot.imespro.ai/api/v1/provision";
+    char body[256];
+    int body_len = snprintf(body, sizeof(body),
+                            "{\"deviceName\":\"%s\",\"provisionDeviceKey\":\"%s\",\"provisionDeviceSecret\":\"%s\",\"credentialsType\":\"ACCESS_TOKEN\"}",
+                            dev_name, s_app_cfg.prov_key, s_app_cfg.prov_secret);
+    if (body_len <= 0 || body_len >= (int)sizeof(body)) {
+        ESP_LOGE(TAG, "Provision body too long");
+        return false;
+    }
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        ESP_LOGE(TAG, "HTTP client init failed for TB provision");
+        return false;
+    }
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_post_field(client, body, body_len);
+
+    // Log raw request
+    ESP_LOGI(TAG, "=== RAW REQUEST ===");
+    ESP_LOGI(TAG, "URL: %s", url);
+    ESP_LOGI(TAG, "Body: %s", body);
+    ESP_LOGI(TAG, "===================");
+
+    // Use open/write/fetch/read instead of perform to capture response body
+    esp_err_t err = esp_http_client_open(client, body_len);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP client open failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    int wlen = esp_http_client_write(client, body, body_len);
+    if (wlen < 0) {
+        ESP_LOGE(TAG, "HTTP client write failed");
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    int64_t clen = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    bool ok = (status == 200);
+    bool token_ok = false;
+
+    // Log raw response
+    ESP_LOGI(TAG, "=== RAW RESPONSE ===");
+    ESP_LOGI(TAG, "HTTP Status: %d", status);
+    ESP_LOGI(TAG, "Content-Length: %lld", (long long)clen);
+
+    char resp[1024] = {0};
+    int total_read = 0;
+    while (total_read < (int)sizeof(resp) - 1) {
+        int r = esp_http_client_read(client, resp + total_read, (sizeof(resp) - 1) - total_read);
+        if (r <= 0) break;
+        total_read += r;
+    }
+    resp[total_read] = '\0';
+    ESP_LOGI(TAG, "Read bytes: %d", total_read);
+    ESP_LOGI(TAG, "Response Body: %s", resp);
+    ESP_LOGI(TAG, "====================");
+
+    if (ok && total_read > 0) {
+        token_ok = parse_token_from_response(resp, s_app_cfg.token, sizeof(s_app_cfg.token));
+        ESP_LOGI(TAG, "Token parsed: %s", token_ok ? "YES" : "NO");
+        if (token_ok) {
+            ESP_LOGI(TAG, "Token value: %s", s_app_cfg.token);
+        }
+    }
+    esp_http_client_cleanup(client);
+
+    if (!ok || !token_ok) {
+        ESP_LOGE(TAG, "TB provisioning failed status=%d err=%s", status, esp_err_to_name(err));
+        return false;
+    }
+    ESP_LOGI(TAG, "TB provisioning via HTTP succeeded, token saved");
+    s_has_token = true;
+    app_config_save(&s_app_cfg);
+    return true;
+}
 static void init_nvs(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -135,12 +212,35 @@ static bool factory_reset_button_pressed(void)
 
 static void handle_factory_reset(void)
 {
-    if (factory_reset_button_pressed()) {
-        ESP_LOGW(TAG, "Factory reset requested via BOOT button, clearing stored config");
+    ESP_LOGI(TAG, "Checking factory reset button...");
+    bool pressed = factory_reset_button_pressed();
+    ESP_LOGI(TAG, "BOOT button state: %s", pressed ? "PRESSED" : "NOT PRESSED");
+    if (!pressed) return;
+
+    ESP_LOGW(TAG, "BOOT button detected! Hold for 1.5 seconds to factory reset...");
+    // Require hold for 1.5 seconds to confirm reset
+    const int confirm_ms = 1500;
+    int elapsed = 0;
+    while (factory_reset_button_pressed() && elapsed < confirm_ms) {
+        led_status_set_rgb(48, 0, 0); // red while holding
+        vTaskDelay(pdMS_TO_TICKS(100));
+        elapsed += 100;
+        if (elapsed % 500 == 0) {
+            ESP_LOGI(TAG, "Holding... %d/%d ms", elapsed, confirm_ms);
+        }
+    }
+    if (elapsed >= confirm_ms) {
+        ESP_LOGW(TAG, "Factory reset confirmed, clearing stored config and rebooting");
         esp_err_t err = app_config_clear();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Failed to clear config: %s", esp_err_to_name(err));
         }
+        led_status_set_rgb(64, 0, 0);
+        vTaskDelay(pdMS_TO_TICKS(300));
+        esp_restart();
+    } else {
+        ESP_LOGW(TAG, "Button released too early (%d ms), factory reset cancelled", elapsed);
+        led_status_off();
     }
 }
 
@@ -153,70 +253,32 @@ static void load_config_or_defaults(void)
         app_config_set_defaults(&s_app_cfg);
     }
     size_t ssid_len = safe_strlen_limit(s_app_cfg.ssid, sizeof(s_app_cfg.ssid));
-    size_t pass_len = safe_strlen_limit(s_app_cfg.password, sizeof(s_app_cfg.password));
     s_has_token = safe_strlen_limit(s_app_cfg.token, sizeof(s_app_cfg.token)) > 0;
+    s_has_prov_creds = safe_strlen_limit(s_app_cfg.prov_key, sizeof(s_app_cfg.prov_key)) > 0 &&
+                       safe_strlen_limit(s_app_cfg.prov_secret, sizeof(s_app_cfg.prov_secret)) > 0;
+    // Auto-fill provisioning credentials if none provided
+    if (!s_has_prov_creds) {
+        strncpy(s_app_cfg.prov_key, DEFAULT_PROV_KEY, sizeof(s_app_cfg.prov_key) - 1);
+        strncpy(s_app_cfg.prov_secret, DEFAULT_PROV_SECRET, sizeof(s_app_cfg.prov_secret) - 1);
+        s_has_prov_creds = true;
+    }
 
     if (state == APP_CONFIG_STATE_VALID && ssid_len > 0) {
         s_config_valid = true;
-        s_using_fallback = false;
     } else {
         s_config_valid = false;
-        s_using_fallback = true;
         memset(&s_app_cfg, 0, sizeof(s_app_cfg));
-        strncpy(s_app_cfg.ssid, DEFAULT_WIFI_SSID, sizeof(s_app_cfg.ssid) - 1);
-        strncpy(s_app_cfg.password, DEFAULT_WIFI_PASSWORD, sizeof(s_app_cfg.password) - 1);
         s_app_cfg.version = APP_CONFIG_VERSION;
-        s_app_cfg.magic = 0; // not marked as configured
+        s_app_cfg.magic = 0;
         s_has_token = false;
         if (state == APP_CONFIG_STATE_MIGRATE) {
-            ESP_LOGW(TAG, "Stored config schema mismatch; using built-in defaults");
+            ESP_LOGW(TAG, "Stored config schema mismatch; no usable WiFi config found");
         } else {
-            ESP_LOGW(TAG, "No stored WiFi config; using built-in defaults");
+            ESP_LOGW(TAG, "No stored WiFi config; provisioning required");
         }
     }
 }
 
-static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
-{
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        esp_wifi_connect();
-    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-    }
-}
-
-static void wifi_init_sta(const char *wifi_ssid, const char *wifi_password)
-{
-    if (!wifi_ssid || wifi_ssid[0] == '\0') {
-        ESP_LOGE(TAG, "Cannot connect: SSID not set");
-        return;
-    }
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    wifi_config_t wifi_config = { 0 };
-    strncpy((char *)wifi_config.sta.ssid, wifi_ssid, sizeof(wifi_config.sta.ssid) - 1);
-    strncpy((char *)wifi_config.sta.password, wifi_password ? wifi_password : "", sizeof(wifi_config.sta.password) - 1);
-    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-
-    s_wifi_event_group = xEventGroupCreate();
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_start());
-
-    ESP_LOGI(TAG, "Connecting to WiFi (using %s credentials)", s_config_valid ? "stored" : "default");
-    xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
-    ESP_LOGI(TAG, "WiFi connected");
-}
 
 static void print_wifi_mac(void)
 {
@@ -391,10 +453,22 @@ static void send_frame(camera_fb_t *fb)
     esp_http_client_set_post_field(client, body, body_len);
 
     esp_err_t err = esp_http_client_perform(client);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HTTP POST failed: %s", esp_err_to_name(err));
+    int status = esp_http_client_get_status_code(client);
+    bool ok = (err == ESP_OK && status >= 200 && status < 300);
+    if (!ok) {
+        s_http_fail_streak++;
+        if (s_http_fail_streak >= s_http_fail_threshold && !s_net_error) {
+            s_net_error = true;
+            ESP_LOGE(TAG, "Network send failing (status=%d, err=%s)", status, esp_err_to_name(err));
+        }
     } else {
-        ESP_LOGI(TAG, "Sent frame len=%d, status=%d", fb->len, esp_http_client_get_status_code(client));
+        s_http_fail_streak = 0;
+        if (s_net_error) {
+            s_net_error = false;
+            turn_on_led_white();
+            ESP_LOGI(TAG, "Network send recovered");
+        }
+        ESP_LOGI(TAG, "Sent frame len=%d, status=%d", fb->len, status);
     }
     esp_http_client_cleanup(client);
     free(body);
@@ -430,21 +504,40 @@ static void capture_task(void *pvParameter)
             send_frame(fb);
             esp_camera_fb_return(fb);
         }
+        if (s_net_error) {
+            s_led_error_toggle = !s_led_error_toggle;
+            led_status_set_rgb(s_led_error_toggle ? 48 : 0, 8, 0); // amber/red blink
+        }
         vTaskDelay(pdMS_TO_TICKS(captureIntervalMs));
     }
 }
 
 void app_main(void)
 {
+    ESP_LOGW(TAG, "========== APP_MAIN STARTED ==========");
     init_nvs();
+    ESP_LOGI(TAG, "NVS initialized, checking factory reset...");
     handle_factory_reset();
     load_config_or_defaults();
-    wifi_init_sta(s_app_cfg.ssid, s_app_cfg.password);
+    if (s_config_valid) {
+        if (!wifi_connect_with_retry(s_app_cfg.ssid, s_app_cfg.password, 3)) {
+            led_status_set_rgb(48, 0, 0); // solid red to signal WiFi failure
+            ESP_LOGE(TAG, "WiFi failed; hold BOOT for 3s at boot to reset and reconfigure");
+            return;
+        }
+    } else {
+        provisioning_run();
+        return;
+    }
+    if (!s_has_token && s_has_prov_creds) {
+        tb_provision_and_store();
+    }
     print_wifi_mac();
     init_and_print_camera();
     s_latest_mutex = xSemaphoreCreateMutex();
     start_http_server();
     turn_on_led_white();
+    mqtt_app_start(s_app_cfg.token);
 
     // Create capture task with 8KB stack to avoid stack overflow
     BaseType_t ret = xTaskCreate(

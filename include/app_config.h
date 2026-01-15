@@ -5,15 +5,17 @@
 #include "esp_err.h"
 
 #define APP_CONFIG_MAGIC   0xA5
-#define APP_CONFIG_VERSION 1
+#define APP_CONFIG_VERSION 2
 
 typedef struct __attribute__((packed)) {
     uint8_t magic;       // APP_CONFIG_MAGIC when populated
     uint8_t version;     // schema version
     char ssid[33];       // Wi-Fi SSID (null-terminated)
     char password[65];   // Wi-Fi password (null-terminated)
-    char token[97];      // Application token
-    uint8_t reserved[16];
+    char token[97];      // Application token (e.g., ThingsBoard access token)
+    char prov_key[65];   // Provisioning key (ThingsBoard)
+    char prov_secret[65];// Provisioning secret (ThingsBoard)
+    uint8_t reserved[8];
 } app_config_t;
 
 typedef enum {

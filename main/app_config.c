@@ -23,6 +23,8 @@ static esp_err_t validate_config(const app_config_t *cfg)
     size_t ssid_len = bounded_strlen(cfg->ssid, sizeof(cfg->ssid));
     size_t pass_len = bounded_strlen(cfg->password, sizeof(cfg->password));
     size_t token_len = bounded_strlen(cfg->token, sizeof(cfg->token));
+    size_t key_len = bounded_strlen(cfg->prov_key, sizeof(cfg->prov_key));
+    size_t secret_len = bounded_strlen(cfg->prov_secret, sizeof(cfg->prov_secret));
 
     if (ssid_len == 0 || ssid_len >= sizeof(cfg->ssid)) {
         return ESP_ERR_INVALID_ARG;
@@ -31,6 +33,9 @@ static esp_err_t validate_config(const app_config_t *cfg)
         return ESP_ERR_INVALID_ARG;
     }
     if (token_len >= sizeof(cfg->token)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (key_len >= sizeof(cfg->prov_key) || secret_len >= sizeof(cfg->prov_secret)) {
         return ESP_ERR_INVALID_ARG;
     }
     return ESP_OK;
@@ -98,6 +103,8 @@ esp_err_t app_config_save(const app_config_t *cfg)
     copy.ssid[sizeof(copy.ssid) - 1] = '\0';
     copy.password[sizeof(copy.password) - 1] = '\0';
     copy.token[sizeof(copy.token) - 1] = '\0';
+    copy.prov_key[sizeof(copy.prov_key) - 1] = '\0';
+    copy.prov_secret[sizeof(copy.prov_secret) - 1] = '\0';
 
     esp_err_t err = validate_config(&copy);
     if (err != ESP_OK) {
