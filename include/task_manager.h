@@ -26,6 +26,8 @@ extern SemaphoreHandle_t g_latest_frame_mutex;
 extern volatile uint32_t g_capture_interval_ms;
 extern volatile bool g_save_img;
 extern volatile int g_camera_id;
+extern volatile uint16_t g_frames_per_upload;
+extern volatile uint32_t g_frames_upload_epoch;
 extern volatile bool g_system_running;
 
 // Statistics (updated by tasks)

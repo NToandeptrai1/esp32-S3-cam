@@ -6,6 +6,7 @@
 #include "provisioning.h"
 #include "mqtt_app.h"
 #include "task_manager.h"
+#include "uploader_task.h"
 
 #include "esp_camera.h"
 #include "esp_err.h"
@@ -16,6 +17,7 @@
 #include "esp_http_client.h"
 #include "esp_http_server.h"
 #include "esp_crt_bundle.h"
+#include "esp_sntp.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -24,6 +26,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
+#include <sys/time.h>
 #include "nvs_flash.h"
 
 static const char *TAG = "app";
@@ -31,14 +35,14 @@ static const char *TAG = "app";
 static const char *DEFAULT_PROV_KEY = "qpkqf0hvt4mj608l9vlm";
 static const char *DEFAULT_PROV_SECRET = "b4otyfgxt7pt4w6smvhj";
 
+#ifndef THINGSBOARD_BASE_URL
+#define THINGSBOARD_BASE_URL ""
+#endif
+
 static bool s_config_valid = false;
 static bool s_has_token = false;
 static bool s_has_prov_creds = false;
 static app_config_t s_app_cfg;
-
-// Forward declaration for uploader configuration
-extern void uploader_set_token(const char *token);
-extern void uploader_set_server(const char *host, int camera_id);
 
 static bool parse_token_from_response(const char *resp, char *out_token, size_t out_len)
 {
@@ -243,9 +247,7 @@ static void load_config_or_defaults(void)
         s_config_valid = true;
     } else {
         s_config_valid = false;
-        memset(&s_app_cfg, 0, sizeof(s_app_cfg));
-        s_app_cfg.version = APP_CONFIG_VERSION;
-        s_app_cfg.magic = 0;
+        app_config_set_defaults(&s_app_cfg);
         s_has_token = false;
         if (state == APP_CONFIG_STATE_MIGRATE) {
             ESP_LOGW(TAG, "Stored config schema mismatch; no usable WiFi config found");
@@ -253,6 +255,11 @@ static void load_config_or_defaults(void)
             ESP_LOGW(TAG, "No stored WiFi config; provisioning required");
         }
     }
+
+    if (s_app_cfg.frames_per_upload == 0) {
+        s_app_cfg.frames_per_upload = APP_CONFIG_DEFAULT_FRAMES_PER_UPLOAD;
+    }
+    g_frames_per_upload = s_app_cfg.frames_per_upload;
 }
 
 static void print_wifi_mac(void)
@@ -303,6 +310,134 @@ static void init_and_print_camera(void)
 
     ESP_LOGI(TAG, "Camera PID=0x%04X VER=0x%02X (%s)",
              s->id.PID, s->id.VER, camera_sensor_name(s->id.PID));
+}
+
+static int month_from_str(const char *mon)
+{
+    static const char *months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    for (int i = 0; i < 12; ++i) {
+        if (strncmp(mon, months[i], 3) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool sync_time_from_http_date(const char *url)
+{
+    if (!url || url[0] == '\0') {
+        return false;
+    }
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_HEAD,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 5000,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        return false;
+    }
+
+    esp_err_t err = esp_http_client_perform(client);
+    if (err != ESP_OK) {
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    char *date_hdr = NULL;
+    if (esp_http_client_get_header(client, "Date", &date_hdr) != ESP_OK || !date_hdr) {
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    char wkday[4] = {0};
+    char mon[4] = {0};
+    char tz[4] = {0};
+    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
+    int n = sscanf(date_hdr, "%3s, %d %3s %d %d:%d:%d %3s",
+                   wkday, &day, mon, &year, &hour, &min, &sec, tz);
+    if (n != 8) {
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    int month = month_from_str(mon);
+    if (month < 0) {
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    struct tm tm_time = {0};
+    tm_time.tm_year = year - 1900;
+    tm_time.tm_mon = month;
+    tm_time.tm_mday = day;
+    tm_time.tm_hour = hour;
+    tm_time.tm_min = min;
+    tm_time.tm_sec = sec;
+    tm_time.tm_isdst = 0;
+
+    setenv("TZ", "UTC0", 1);
+    tzset();
+
+    time_t t = mktime(&tm_time);
+    if (t <= 0) {
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    esp_http_client_cleanup(client);
+    return true;
+}
+
+static void sync_time_with_sntp(void)
+{
+    time_t now = 0;
+    struct tm timeinfo = {0};
+
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.google.com");
+    esp_sntp_init();
+
+    int retry = 0;
+    const int retry_count = 10;
+    while (timeinfo.tm_year < (2020 - 1900) && ++retry <= retry_count) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        time(&now);
+        gmtime_r(&now, &timeinfo);
+    }
+
+    if (timeinfo.tm_year >= (2020 - 1900)) {
+        ESP_LOGI(TAG, "Time synced: %04d-%02d-%02d %02d:%02d:%02dZ",
+                 timeinfo.tm_year + 1900,
+                 timeinfo.tm_mon + 1,
+                 timeinfo.tm_mday,
+                 timeinfo.tm_hour,
+                 timeinfo.tm_min,
+                 timeinfo.tm_sec);
+    } else {
+        ESP_LOGW(TAG, "SNTP sync failed, trying HTTP Date");
+        if (sync_time_from_http_date(THINGSBOARD_BASE_URL)) {
+            time(&now);
+            gmtime_r(&now, &timeinfo);
+            ESP_LOGI(TAG, "Time synced via HTTP: %04d-%02d-%02d %02d:%02d:%02dZ",
+                     timeinfo.tm_year + 1900,
+                     timeinfo.tm_mon + 1,
+                     timeinfo.tm_mday,
+                     timeinfo.tm_hour,
+                     timeinfo.tm_min,
+                     timeinfo.tm_sec);
+        } else {
+            ESP_LOGW(TAG, "HTTP Date sync failed");
+        }
+    }
 }
 
 // HTTP server handler for /latest.jpg - uses global frame buffer from task_manager
@@ -372,6 +507,7 @@ void app_main(void)
         ESP_LOGE(TAG, "WiFi failed; hold BOOT for 1.5s at boot to reset and reconfigure");
         return;
     }
+    sync_time_with_sntp();
 
     // Phase 4: ThingsBoard provisioning (if needed)
     if (!s_has_token && s_has_prov_creds) {

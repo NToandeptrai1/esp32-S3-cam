@@ -25,4 +25,5 @@ idf_component_register(
         json
         esp_http_client
         esp_http_server
+        mbedtls
 )

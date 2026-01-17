@@ -22,6 +22,10 @@ static const char *TAG = "mqtt_app";
 // MQTT broker configuration
 static const char *MQTT_BROKER_URI = "mqtt://103.249.117.212:1883";
 
+#ifndef THINGSBOARD_BASE_URL
+#define THINGSBOARD_BASE_URL ""
+#endif
+
 // ThingsBoard topics
 static const char *TOPIC_TELEMETRY = "v1/devices/me/telemetry";
 static const char *TOPIC_ATTRIBUTES = "v1/devices/me/attributes";
@@ -46,6 +50,8 @@ static char s_last_ota_url[256] = {0};
 static bool s_ota_in_progress = false;
 static bool s_reboot_requested = false;
 static bool s_factory_reset_requested = false;
+static char s_last_fw_title[64] = {0};
+static char s_last_fw_version[32] = {0};
 
 // Forward declarations
 static void handle_rpc_request(const char *topic, const char *data, int data_len);
@@ -106,6 +112,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
     case MQTT_EVENT_DATA:
         ESP_LOGI(TAG, "MQTT data received: topic=%.*s",
                  event->topic_len, event->topic);
+        ESP_LOGI(TAG, "MQTT payload: %.*s", event->data_len, event->data);
 
         // Check if it's an RPC request or attributes update
         if (event->topic_len > 0 && event->data_len > 0) {
@@ -188,6 +195,58 @@ static void publish_attribute_flag(const char *key, bool value)
     char payload[64];
     snprintf(payload, sizeof(payload), "{\"%s\":%s}", key, value ? "true" : "false");
     esp_mqtt_client_publish(s_mqtt_client, TOPIC_ATTRIBUTES, payload, 0, 1, 0);
+}
+
+static void publish_fw_state(const char *state, const char *error)
+{
+    if (!s_mqtt_client || !s_mqtt_connected || !state || state[0] == '\0') return;
+    char payload[160];
+    if (error && error[0] != '\0') {
+        snprintf(payload, sizeof(payload), "{\"fw_state\":\"%s\",\"fw_error\":\"%s\"}", state, error);
+    } else {
+        snprintf(payload, sizeof(payload), "{\"fw_state\":\"%s\"}", state);
+    }
+    esp_mqtt_client_publish(s_mqtt_client, TOPIC_ATTRIBUTES, payload, 0, 1, 0);
+}
+
+static bool url_encode_into(const char *in, char *out, size_t out_len)
+{
+    if (!in || !out || out_len == 0) return false;
+    size_t oi = 0;
+    for (size_t i = 0; in[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)in[i];
+        bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+        if (safe) {
+            if (oi + 1 >= out_len) return false;
+            out[oi++] = (char)c;
+        } else {
+            if (oi + 3 >= out_len) return false;
+            static const char hex[] = "0123456789ABCDEF";
+            out[oi++] = '%';
+            out[oi++] = hex[(c >> 4) & 0xF];
+            out[oi++] = hex[c & 0xF];
+        }
+    }
+    out[oi] = '\0';
+    return true;
+}
+
+static bool build_tb_ota_url(const char *title, const char *version, char *out, size_t out_len)
+{
+    if (!title || !version || !out || out_len == 0) return false;
+    if (THINGSBOARD_BASE_URL[0] == '\0' || s_current_token[0] == '\0') return false;
+
+    char enc_title[96];
+    char enc_version[64];
+    if (!url_encode_into(title, enc_title, sizeof(enc_title)) ||
+        !url_encode_into(version, enc_version, sizeof(enc_version))) {
+        return false;
+    }
+
+    int n = snprintf(out, out_len, "%s/api/v1/%s/firmware?title=%s&version=%s",
+                     THINGSBOARD_BASE_URL, s_current_token, enc_title, enc_version);
+    return (n > 0 && n < (int)out_len);
 }
 
 static void handle_rpc_request(const char *topic, const char *data, int data_len)
@@ -313,6 +372,13 @@ static void handle_attributes(const char *data, int data_len)
         return;
     }
 
+    cJSON *deleted = cJSON_GetObjectItem(json, "deleted");
+    if (deleted && cJSON_IsArray(deleted)) {
+        ESP_LOGI(TAG, "Attributes delete event");
+        cJSON_Delete(json);
+        return;
+    }
+
     cJSON *root = json;
     cJSON *shared = cJSON_GetObjectItem(json, "shared");
     if (shared && cJSON_IsObject(shared)) {
@@ -345,6 +411,26 @@ static void handle_attributes(const char *data, int data_len)
         }
     }
 
+    const cJSON *frames_per_upload = cJSON_GetObjectItem(root, "frames_per_upload");
+    if (frames_per_upload) {
+        int new_frames = (int)g_frames_per_upload;
+        if (parse_int_item(frames_per_upload, &new_frames) &&
+            new_frames > 0 && new_frames <= APP_CONFIG_MAX_FRAMES_PER_UPLOAD) {
+            if (g_frames_per_upload != (uint16_t)new_frames) {
+                g_frames_per_upload = (uint16_t)new_frames;
+                s_app_cfg.frames_per_upload = (uint16_t)new_frames;
+                ESP_LOGI(TAG, "frames_per_upload set to %u", (unsigned)g_frames_per_upload);
+                esp_err_t save_err = app_config_save(&s_app_cfg);
+                if (save_err != ESP_OK) {
+                    ESP_LOGW(TAG, "Failed to save frames_per_upload: %s", esp_err_to_name(save_err));
+                }
+            } else {
+                ESP_LOGI(TAG, "frames_per_upload refresh: %u", (unsigned)g_frames_per_upload);
+            }
+            g_frames_upload_epoch++;
+        }
+    }
+
     const cJSON *reboot = cJSON_GetObjectItem(root, "reboot");
     bool reboot_value = false;
     if (parse_bool_item(reboot, &reboot_value) && reboot_value && !s_reboot_requested) {
@@ -369,6 +455,44 @@ static void handle_attributes(const char *data, int data_len)
         vTaskDelay(pdMS_TO_TICKS(200));
         app_config_clear();
         esp_restart();
+    }
+
+    const cJSON *fw_title = cJSON_GetObjectItem(root, "fw_title");
+    const cJSON *fw_version = cJSON_GetObjectItem(root, "fw_version");
+    const cJSON *fw_checksum = cJSON_GetObjectItem(root, "fw_checksum");
+    const cJSON *fw_checksum_algo = cJSON_GetObjectItem(root, "fw_checksum_algorithm");
+
+    if (fw_title && cJSON_IsString(fw_title) && fw_version && cJSON_IsString(fw_version)) {
+        const char *title = fw_title->valuestring;
+        const char *version = fw_version->valuestring;
+
+        const esp_app_desc_t *app_desc = esp_app_get_description();
+        if (app_desc && strcmp(app_desc->version, version) == 0) {
+            ESP_LOGI(TAG, "Firmware already at version %s, skipping OTA", version);
+        } else if (s_ota_in_progress) {
+            ESP_LOGW(TAG, "OTA already in progress, skipping TB metadata");
+        } else if (strcmp(s_last_fw_title, title) != 0 || strcmp(s_last_fw_version, version) != 0) {
+            strncpy(s_last_fw_title, title, sizeof(s_last_fw_title) - 1);
+            strncpy(s_last_fw_version, version, sizeof(s_last_fw_version) - 1);
+            s_last_fw_title[sizeof(s_last_fw_title) - 1] = '\0';
+            s_last_fw_version[sizeof(s_last_fw_version) - 1] = '\0';
+
+            char ota_url[256];
+            if (build_tb_ota_url(title, version, ota_url, sizeof(ota_url))) {
+                ESP_LOGI(TAG, "TB OTA metadata: title=%s version=%s", title, version);
+                if (fw_checksum && cJSON_IsString(fw_checksum)) {
+                    const char *algo = (fw_checksum_algo && cJSON_IsString(fw_checksum_algo))
+                        ? fw_checksum_algo->valuestring : "SHA256";
+                    ESP_LOGI(TAG, "TB OTA checksum (%s): %s", algo, fw_checksum->valuestring);
+                }
+                perform_ota_update(ota_url, -1);
+            } else {
+                ESP_LOGE(TAG, "Failed to build TB OTA URL");
+                publish_fw_state("FAILED", "build_url");
+            }
+        } else {
+            ESP_LOGI(TAG, "TB OTA metadata unchanged, skipping");
+        }
     }
 
     if (ota_url && cJSON_IsString(ota_url) && ota_url->valuestring[0] != '\0') {
@@ -401,6 +525,8 @@ static void ota_task(void *pvParameter)
     // Blue LED during OTA
     led_status_set_rgb(0, 0, 48);
 
+    publish_fw_state("DOWNLOADING", NULL);
+
     esp_http_client_config_t http_config = {
         .url = url,
         .crt_bundle_attach = esp_crt_bundle_attach,
@@ -415,11 +541,13 @@ static void ota_task(void *pvParameter)
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "OTA update successful, rebooting...");
         led_status_set_rgb(0, 48, 0);  // Green on success
+        publish_fw_state("UPDATED", NULL);
         vTaskDelay(pdMS_TO_TICKS(1000));
         esp_restart();
     } else {
         ESP_LOGE(TAG, "OTA update failed: %s", esp_err_to_name(ret));
         led_status_set_rgb(48, 0, 0);  // Red on failure
+        publish_fw_state("FAILED", esp_err_to_name(ret));
         vTaskDelay(pdMS_TO_TICKS(2000));
         led_status_white();  // Return to normal
     }
@@ -693,8 +821,7 @@ void mqtt_task(void *pvParameter)
 
         // Check if we need to provision (no token or disconnected too long)
         if (needs_provision ||
-            (!s_mqtt_connected && s_disconnect_start > 0 &&
-             (now - s_disconnect_start) >= pdMS_TO_TICKS(REPROVISION_DISCONNECT_TIME_MS))) {
+            (!s_mqtt_connected && s_disconnect_start > 0)) {
 
             if (tb_has_prov_credentials(&s_app_cfg)) {
                 if (s_last_provision_attempt == 0 ||

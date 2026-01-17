@@ -1,4 +1,5 @@
 #include "task_manager.h"
+#include "app_config.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include <string.h>
@@ -25,6 +26,8 @@ SemaphoreHandle_t g_latest_frame_mutex = NULL;
 volatile uint32_t g_capture_interval_ms = 1000;
 volatile bool g_save_img = true;
 volatile int g_camera_id = 1;
+volatile uint16_t g_frames_per_upload = APP_CONFIG_DEFAULT_FRAMES_PER_UPLOAD;
+volatile uint32_t g_frames_upload_epoch = 0;
 volatile bool g_system_running = false;
 
 // Statistics
