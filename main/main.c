@@ -1,542 +1,279 @@
-#include "goouuu_board.h"
-#include "goouuu_camera.h"
-#include "app_config.h"
-#include "led_status.h"
-#include "wifi_manager.h"
-#include "provisioning.h"
-#include "mqtt_app.h"
-#include "task_manager.h"
-#include "uploader_task.h"
+/*
+ * ESP32-S3 - CHỐNG MOTION BLUR cho xe 5cm/s
+ *
+ * Vấn đề: AEC tự động chọn shutter dài → ảnh nhòe khi xe di chuyển
+ * Fix: Manual exposure thấp (shutter nhanh) + tăng gain bù sáng
+ *
+ * Nếu ảnh tối quá  → tăng AEC_VALUE lên (400, 500, 600...)
+ * Nếu vẫn nhòe     → giảm AEC_VALUE xuống (100, 150...)
+ * Nếu quá sáng     → giảm AEC_VALUE xuống
+ */
 
-#include "esp_camera.h"
-#include "esp_err.h"
+#include <string.h>
 #include "esp_log.h"
-#include "esp_mac.h"
+#include "esp_err.h"
+#include "nvs_flash.h"
+#include "esp_netif.h"
+#include "esp_event.h"
+#include "esp_wifi.h"
+#include "esp_http_server.h"
+#include "esp_camera.h"
 #include "esp_system.h"
 #include "esp_psram.h"
-#include "esp_http_client.h"
-#include "esp_http_server.h"
-#include "esp_crt_bundle.h"
-#include "esp_sntp.h"
-#include "driver/gpio.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/semphr.h"
-#include "freertos/event_groups.h"
-#include <stdlib.h>
-#include <string.h>
-#include <ctype.h>
-#include <time.h>
-#include <sys/time.h>
-#include "nvs_flash.h"
+#include "esp_timer.h"
 
-static const char *TAG = "app";
+static const char *TAG = "CAM";
 
-static const char *DEFAULT_PROV_KEY = "qpkqf0hvt4mj608l9vlm";
-static const char *DEFAULT_PROV_SECRET = "b4otyfgxt7pt4w6smvhj";
+#define WIFI_SSID "MUOI CA PHE CN2"
+#define WIFI_PASS "68686868"
 
-#ifndef THINGSBOARD_BASE_URL
-#define THINGSBOARD_BASE_URL ""
-#endif
+// ── Tune 2 giá trị này thôi ──────────────────────────────────
+// AEC_VALUE: 0-1200. Thấp = shutter nhanh = ít blur, tối hơn
+// AGC_GAIN:  0-30.  Cao = bù sáng khi shutter nhanh
+#define AEC_VALUE   180    // bắt đầu ở đây, chỉnh dần
+#define AGC_GAIN    5      // tăng nếu ảnh tối
+// ─────────────────────────────────────────────────────────────
 
-static bool s_config_valid = false;
-static bool s_has_token = false;
-static bool s_has_prov_creds = false;
-static app_config_t s_app_cfg;
+#define PART_BOUNDARY "123456789000000000000987654321"
+static const char* _STREAM_CT  = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
+static const char* _STREAM_BND = "\r\n--" PART_BOUNDARY "\r\n";
+#define _STREAM_PART "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n"
 
-static bool parse_token_from_response(const char *resp, char *out_token, size_t out_len)
-{
-    if (!resp || !out_token || out_len == 0) return false;
-    const char *keys[] = { "credentialsValue", "accessToken" };
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
-        const char *p = strstr(resp, keys[i]);
-        if (!p) continue;
-        p = strchr(p, ':');
-        if (!p) continue;
-        p++;
-        while (*p && (*p == ' ' || *p == '\"')) p++;
-        const char *end = p;
-        while (*end && *end != '\"' && *end != '\n' && *end != '\r') end++;
-        size_t len = end - p;
-        if (len > 0 && len < out_len) {
-            memcpy(out_token, p, len);
-            out_token[len] = '\0';
-            return true;
-        }
-    }
-    return false;
-}
+// Pins ESP32-S3 Freenove
+#define CAM_PIN_PWDN  -1
+#define CAM_PIN_RESET -1
+#define CAM_PIN_XCLK  15
+#define CAM_PIN_SIOD  4
+#define CAM_PIN_SIOC  5
+#define CAM_PIN_D7 16
+#define CAM_PIN_D6 17
+#define CAM_PIN_D5 18
+#define CAM_PIN_D4 12
+#define CAM_PIN_D3 10
+#define CAM_PIN_D2 8
+#define CAM_PIN_D1 9
+#define CAM_PIN_D0 11
+#define CAM_PIN_VSYNC 6
+#define CAM_PIN_HREF  7
+#define CAM_PIN_PCLK  13
 
-static bool tb_provision_and_store(void)
-{
-    if (!s_has_prov_creds) {
-        ESP_LOGW(TAG, "No provisioning credentials configured");
-        return false;
-    }
-    char dev_name[48];
-    uint8_t mac[6] = { 0 };
-    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
-        snprintf(dev_name, sizeof(dev_name), "cam-unknown");
-    } else {
-        snprintf(dev_name, sizeof(dev_name), "cam-%02X%02X%02X%02X%02X%02X",
-                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    }
+// ── Handlers ────────────────────────────────────────────────
 
-    const char *url = "https://tcm-iot.imespro.ai/api/v1/provision";
-    char body[256];
-    int body_len = snprintf(body, sizeof(body),
-                            "{\"deviceName\":\"%s\",\"provisionDeviceKey\":\"%s\",\"provisionDeviceSecret\":\"%s\",\"credentialsType\":\"ACCESS_TOKEN\"}",
-                            dev_name, s_app_cfg.prov_key, s_app_cfg.prov_secret);
-    if (body_len <= 0 || body_len >= (int)sizeof(body)) {
-        ESP_LOGE(TAG, "Provision body too long");
-        return false;
-    }
-
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = HTTP_METHOD_POST,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) {
-        ESP_LOGE(TAG, "HTTP client init failed for TB provision");
-        return false;
-    }
-    esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_post_field(client, body, body_len);
-
-    ESP_LOGI(TAG, "=== TB PROVISIONING ===");
-    ESP_LOGI(TAG, "URL: %s", url);
-    ESP_LOGI(TAG, "Device: %s", dev_name);
-
-    esp_err_t err = esp_http_client_open(client, body_len);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HTTP client open failed: %s", esp_err_to_name(err));
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    int wlen = esp_http_client_write(client, body, body_len);
-    if (wlen < 0) {
-        ESP_LOGE(TAG, "HTTP client write failed");
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    int64_t clen = esp_http_client_fetch_headers(client);
-    int status = esp_http_client_get_status_code(client);
-    bool ok = (status == 200);
-    bool token_ok = false;
-
-    ESP_LOGI(TAG, "HTTP Status: %d, Content-Length: %lld", status, (long long)clen);
-
-    char resp[1024] = {0};
-    int total_read = 0;
-    while (total_read < (int)sizeof(resp) - 1) {
-        int r = esp_http_client_read(client, resp + total_read, (sizeof(resp) - 1) - total_read);
-        if (r <= 0) break;
-        total_read += r;
-    }
-    resp[total_read] = '\0';
-
-    if (ok && total_read > 0) {
-        token_ok = parse_token_from_response(resp, s_app_cfg.token, sizeof(s_app_cfg.token));
-        if (token_ok) {
-            ESP_LOGI(TAG, "Token obtained successfully");
-        }
-    }
-    esp_http_client_cleanup(client);
-
-    if (!ok || !token_ok) {
-        ESP_LOGE(TAG, "TB provisioning failed status=%d", status);
-        return false;
-    }
-    ESP_LOGI(TAG, "TB provisioning succeeded");
-    s_has_token = true;
-    app_config_save(&s_app_cfg);
-    return true;
-}
-
-static void init_nvs(void)
-{
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(err);
-}
-
-static size_t safe_strlen_limit(const char *str, size_t max_len)
-{
-    if (!str) return 0;
-    size_t len = 0;
-    while (len < max_len && str[len] != '\0') {
-        len++;
-    }
-    return len;
-}
-
-static bool factory_reset_button_pressed(void)
-{
-    gpio_config_t io_conf = {
-        .pin_bit_mask = 1ULL << GOOUUU_GPIO_BOOT,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&io_conf);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    return gpio_get_level(GOOUUU_GPIO_BOOT) == 0;
-}
-
-static void handle_factory_reset(void)
-{
-    ESP_LOGI(TAG, "Checking factory reset button...");
-    bool pressed = factory_reset_button_pressed();
-    ESP_LOGI(TAG, "BOOT button state: %s", pressed ? "PRESSED" : "NOT PRESSED");
-    if (!pressed) return;
-
-    ESP_LOGW(TAG, "BOOT button detected! Hold for 1.5 seconds to factory reset...");
-    const int confirm_ms = 1500;
-    int elapsed = 0;
-    while (factory_reset_button_pressed() && elapsed < confirm_ms) {
-        led_status_set_rgb(48, 0, 0);
-        vTaskDelay(pdMS_TO_TICKS(100));
-        elapsed += 100;
-        if (elapsed % 500 == 0) {
-            ESP_LOGI(TAG, "Holding... %d/%d ms", elapsed, confirm_ms);
-        }
-    }
-    if (elapsed >= confirm_ms) {
-        ESP_LOGW(TAG, "Factory reset confirmed, clearing stored config and rebooting");
-        esp_err_t err = app_config_clear();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to clear config: %s", esp_err_to_name(err));
-        }
-        led_status_set_rgb(64, 0, 0);
-        vTaskDelay(pdMS_TO_TICKS(300));
-        esp_restart();
-    } else {
-        ESP_LOGW(TAG, "Button released too early (%d ms), factory reset cancelled", elapsed);
-        led_status_off();
-    }
-}
-
-static void load_config_or_defaults(void)
-{
-    app_config_state_t state = APP_CONFIG_STATE_EMPTY;
-    esp_err_t err = app_config_load(&s_app_cfg, &state);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Config load error: %s", esp_err_to_name(err));
-        app_config_set_defaults(&s_app_cfg);
-    }
-    size_t ssid_len = safe_strlen_limit(s_app_cfg.ssid, sizeof(s_app_cfg.ssid));
-    s_has_token = safe_strlen_limit(s_app_cfg.token, sizeof(s_app_cfg.token)) > 0;
-    s_has_prov_creds = safe_strlen_limit(s_app_cfg.prov_key, sizeof(s_app_cfg.prov_key)) > 0 &&
-                       safe_strlen_limit(s_app_cfg.prov_secret, sizeof(s_app_cfg.prov_secret)) > 0;
-
-    if (!s_has_prov_creds) {
-        strncpy(s_app_cfg.prov_key, DEFAULT_PROV_KEY, sizeof(s_app_cfg.prov_key) - 1);
-        strncpy(s_app_cfg.prov_secret, DEFAULT_PROV_SECRET, sizeof(s_app_cfg.prov_secret) - 1);
-        s_has_prov_creds = true;
-    }
-
-    if (state == APP_CONFIG_STATE_VALID && ssid_len > 0) {
-        s_config_valid = true;
-    } else {
-        s_config_valid = false;
-        app_config_set_defaults(&s_app_cfg);
-        s_has_token = false;
-        if (state == APP_CONFIG_STATE_MIGRATE) {
-            ESP_LOGW(TAG, "Stored config schema mismatch; no usable WiFi config found");
-        } else {
-            ESP_LOGW(TAG, "No stored WiFi config; provisioning required");
-        }
-    }
-
-    if (s_app_cfg.frames_per_upload == 0) {
-        s_app_cfg.frames_per_upload = APP_CONFIG_DEFAULT_FRAMES_PER_UPLOAD;
-    }
-    g_frames_per_upload = s_app_cfg.frames_per_upload;
-}
-
-static void print_wifi_mac(void)
-{
-    uint8_t mac[6] = { 0 };
-    esp_err_t err = esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Read WiFi MAC failed: %s", esp_err_to_name(err));
-        return;
-    }
-    ESP_LOGI(TAG, "WiFi STA MAC: %02X:%02X:%02X:%02X:%02X:%02X",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-}
-
-static const char *camera_sensor_name(uint16_t pid)
-{
-    switch (pid) {
-    case 0x2642:
-        return "OV2640";
-    case 0x3660:
-        return "OV3660";
-    case 0x5640:
-        return "OV5640";
-    default:
-        return "Unknown";
-    }
-}
-
-static void init_and_print_camera(void)
-{
-    camera_config_t config = goouuu_camera_config_default();
-    esp_err_t err = esp_camera_init(&config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Camera init failed: %s", esp_err_to_name(err));
-        return;
-    }
-
-    sensor_t *s = esp_camera_sensor_get();
-    if (s == NULL) {
-        ESP_LOGE(TAG, "Camera sensor not available");
-        return;
-    }
-
-    s->set_hmirror(s, 1);
-    s->set_vflip(s, 0);
-    s->set_quality(s, 4);
-    s->set_framesize(s, FRAMESIZE_HVGA);
-
-    ESP_LOGI(TAG, "Camera PID=0x%04X VER=0x%02X (%s)",
-             s->id.PID, s->id.VER, camera_sensor_name(s->id.PID));
-}
-
-static int month_from_str(const char *mon)
-{
-    static const char *months[] = {
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
-    };
-    for (int i = 0; i < 12; ++i) {
-        if (strncmp(mon, months[i], 3) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static bool sync_time_from_http_date(const char *url)
-{
-    if (!url || url[0] == '\0') {
-        return false;
-    }
-
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = HTTP_METHOD_HEAD,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = 5000,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) {
-        return false;
-    }
-
-    esp_err_t err = esp_http_client_perform(client);
-    if (err != ESP_OK) {
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    char *date_hdr = NULL;
-    if (esp_http_client_get_header(client, "Date", &date_hdr) != ESP_OK || !date_hdr) {
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    char wkday[4] = {0};
-    char mon[4] = {0};
-    char tz[4] = {0};
-    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
-    int n = sscanf(date_hdr, "%3s, %d %3s %d %d:%d:%d %3s",
-                   wkday, &day, mon, &year, &hour, &min, &sec, tz);
-    if (n != 8) {
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    int month = month_from_str(mon);
-    if (month < 0) {
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    struct tm tm_time = {0};
-    tm_time.tm_year = year - 1900;
-    tm_time.tm_mon = month;
-    tm_time.tm_mday = day;
-    tm_time.tm_hour = hour;
-    tm_time.tm_min = min;
-    tm_time.tm_sec = sec;
-    tm_time.tm_isdst = 0;
-
-    setenv("TZ", "UTC0", 1);
-    tzset();
-
-    time_t t = mktime(&tm_time);
-    if (t <= 0) {
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
-    settimeofday(&tv, NULL);
-    esp_http_client_cleanup(client);
-    return true;
-}
-
-static void sync_time_with_sntp(void)
-{
-    time_t now = 0;
-    struct tm timeinfo = {0};
-
-    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
-    esp_sntp_setservername(1, "time.google.com");
-    esp_sntp_init();
-
-    int retry = 0;
-    const int retry_count = 10;
-    while (timeinfo.tm_year < (2020 - 1900) && ++retry <= retry_count) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        time(&now);
-        gmtime_r(&now, &timeinfo);
-    }
-
-    if (timeinfo.tm_year >= (2020 - 1900)) {
-        ESP_LOGI(TAG, "Time synced: %04d-%02d-%02d %02d:%02d:%02dZ",
-                 timeinfo.tm_year + 1900,
-                 timeinfo.tm_mon + 1,
-                 timeinfo.tm_mday,
-                 timeinfo.tm_hour,
-                 timeinfo.tm_min,
-                 timeinfo.tm_sec);
-    } else {
-        ESP_LOGW(TAG, "SNTP sync failed, trying HTTP Date");
-        if (sync_time_from_http_date(THINGSBOARD_BASE_URL)) {
-            time(&now);
-            gmtime_r(&now, &timeinfo);
-            ESP_LOGI(TAG, "Time synced via HTTP: %04d-%02d-%02d %02d:%02d:%02dZ",
-                     timeinfo.tm_year + 1900,
-                     timeinfo.tm_mon + 1,
-                     timeinfo.tm_mday,
-                     timeinfo.tm_hour,
-                     timeinfo.tm_min,
-                     timeinfo.tm_sec);
-        } else {
-            ESP_LOGW(TAG, "HTTP Date sync failed");
-        }
-    }
-}
-
-// HTTP server handler for /latest.jpg - uses global frame buffer from task_manager
-static esp_err_t latest_jpeg_handler(httpd_req_t *req)
-{
-    if (!g_latest_frame_mutex) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
-    if (xSemaphoreTake(g_latest_frame_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
-    if (!g_latest_buf || g_latest_len == 0) {
-        xSemaphoreGive(g_latest_frame_mutex);
-        httpd_resp_set_status(req, "503 Service Unavailable");
-        httpd_resp_sendstr(req, "No frame available");
-        return ESP_OK;
-    }
+static esp_err_t capture_handler(httpd_req_t *req) {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (fb) esp_camera_fb_return(fb);          // flush stale
+    fb = esp_camera_fb_get();
+    if (!fb) { httpd_resp_send_500(req); return ESP_FAIL; }
     httpd_resp_set_type(req, "image/jpeg");
-    esp_err_t res = httpd_resp_send(req, (const char *)g_latest_buf, g_latest_len);
-    xSemaphoreGive(g_latest_frame_mutex);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t r = httpd_resp_send(req, (char*)fb->buf, fb->len);
+    esp_camera_fb_return(fb);
+    return r;
+}
+
+static esp_err_t stream_handler(httpd_req_t *req) {
+    char part[64];
+    esp_err_t res = httpd_resp_set_type(req, _STREAM_CT);
+    if (res != ESP_OK) return res;
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    int64_t t0 = esp_timer_get_time();
+    int n = 0, total = 0;
+
+    while (true) {
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (!fb) { res = ESP_FAIL; break; }
+
+        res = httpd_resp_send_chunk(req, _STREAM_BND, strlen(_STREAM_BND));
+        if (res != ESP_OK) { esp_camera_fb_return(fb); break; }
+
+        size_t hl = snprintf(part, sizeof(part), _STREAM_PART, fb->len);
+        res = httpd_resp_send_chunk(req, part, hl);
+        if (res != ESP_OK) { esp_camera_fb_return(fb); break; }
+
+        res = httpd_resp_send_chunk(req, (char*)fb->buf, fb->len);
+        esp_camera_fb_return(fb);
+        if (res != ESP_OK) break;
+
+        total++; n++;
+        int64_t now = esp_timer_get_time();
+        if (now - t0 >= 1000000) {
+            ESP_LOGI(TAG, "FPS: %.1f", n * 1000000.0f / (float)(now - t0));
+            t0 = now; n = 0;
+        }
+    }
+    ESP_LOGI(TAG, "Stream end, frames=%d", total);
     return res;
 }
 
-static httpd_handle_t start_http_server(void)
-{
-    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = 8080;
-    httpd_handle_t server = NULL;
-    if (httpd_start(&server, &config) == ESP_OK) {
-        httpd_uri_t latest = {
-            .uri = "/latest.jpg",
-            .method = HTTP_GET,
-            .handler = latest_jpeg_handler,
-            .user_ctx = NULL
-        };
-        httpd_register_uri_handler(server, &latest);
-        ESP_LOGI(TAG, "HTTP server started on port %d", config.server_port);
-    } else {
-        ESP_LOGE(TAG, "Failed to start HTTP server");
-    }
-    return server;
+static esp_err_t root_handler(httpd_req_t *req) {
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+        "ESP32 Anti-Blur Mode\n"
+        "AEC_VALUE=%d  AGC_GAIN=%d\n"
+        "/stream  /capture\n",
+        AEC_VALUE, AGC_GAIN);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, buf);
 }
 
-void app_main(void)
-{
-    ESP_LOGW(TAG, "========== APP_MAIN STARTED (Multi-Task) ==========");
+// ── Server ──────────────────────────────────────────────────
 
-    // Phase 1: Essential initialization
-    init_nvs();
-    ESP_LOGI(TAG, "NVS initialized, checking factory reset...");
-    handle_factory_reset();
-    load_config_or_defaults();
+static void start_server(void) {
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port = 80;
+    cfg.max_open_sockets = 7;
+    cfg.lru_purge_enable = true;
+    cfg.stack_size = 16384;
+    cfg.send_wait_timeout = 3;
+    cfg.recv_wait_timeout = 3;
+    cfg.core_id = 1;
 
-    // Phase 2: LED feedback
-    led_status_set_rgb(32, 32, 0);  // Yellow: starting
+    httpd_handle_t srv = NULL;
+    if (httpd_start(&srv, &cfg) != ESP_OK) return;
 
-    // Phase 3: Network connection or provisioning
-    if (!s_config_valid) {
-        provisioning_run();
-        return;
+    httpd_uri_t u0 = { "/",        HTTP_GET, root_handler,    NULL };
+    httpd_uri_t u1 = { "/capture", HTTP_GET, capture_handler, NULL };
+    httpd_uri_t u2 = { "/stream",  HTTP_GET, stream_handler,  NULL };
+    httpd_register_uri_handler(srv, &u0);
+    httpd_register_uri_handler(srv, &u1);
+    httpd_register_uri_handler(srv, &u2);
+    ESP_LOGI(TAG, "Server ready :80");
+}
+
+// ── WiFi ────────────────────────────────────────────────────
+
+static void wifi_handler(void *arg, esp_event_base_t base,
+                         int32_t id, void *data) {
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START)
+        esp_wifi_connect();
+    else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED)
+        esp_wifi_connect();
+    else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *e = data;
+        ESP_LOGI(TAG, "IP: " IPSTR, IP2STR(&e->ip_info.ip));
+        ESP_LOGI(TAG, "http://" IPSTR "/stream", IP2STR(&e->ip_info.ip));
+        start_server();
     }
+}
 
-    if (!wifi_connect_with_retry(s_app_cfg.ssid, s_app_cfg.password, 3)) {
-        led_status_set_rgb(48, 0, 0);
-        ESP_LOGE(TAG, "WiFi failed; hold BOOT for 1.5s at boot to reset and reconfigure");
-        return;
-    }
-    sync_time_with_sntp();
+static void init_wifi(void) {
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
 
-    // Phase 4: ThingsBoard provisioning (if needed)
-    if (!s_has_token && s_has_prov_creds) {
-        tb_provision_and_store();
-    }
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_handler, NULL);
 
-    // Phase 5: Hardware initialization
-    print_wifi_mac();
-    init_and_print_camera();
+    wifi_config_t wc = {
+        .sta = {
+            .ssid = WIFI_SSID,
+            .password = WIFI_PASS,
+            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+            .listen_interval = 1,
+        }
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_start());
+}
 
-    // Phase 6: Configure uploader with token and server
-    uploader_set_token(s_app_cfg.token);
-    uploader_set_server("http://103.249.117.210:3340", 1);
+// ── Camera ──────────────────────────────────────────────────
 
-    // Phase 7: Start HTTP server (before tasks so it's ready)
-    start_http_server();
+static esp_err_t init_camera(void) {
+    camera_config_t cfg = {
+        .pin_pwdn=CAM_PIN_PWDN, .pin_reset=CAM_PIN_RESET,
+        .pin_xclk=CAM_PIN_XCLK, .pin_sccb_sda=CAM_PIN_SIOD,
+        .pin_sccb_scl=CAM_PIN_SIOC,
+        .pin_d7=CAM_PIN_D7, .pin_d6=CAM_PIN_D6, .pin_d5=CAM_PIN_D5,
+        .pin_d4=CAM_PIN_D4, .pin_d3=CAM_PIN_D3, .pin_d2=CAM_PIN_D2,
+        .pin_d1=CAM_PIN_D1, .pin_d0=CAM_PIN_D0,
+        .pin_vsync=CAM_PIN_VSYNC, .pin_href=CAM_PIN_HREF,
+        .pin_pclk=CAM_PIN_PCLK,
 
-    // Phase 8: Initialize and start all tasks
-    esp_err_t err = task_manager_init(s_app_cfg.token);
+        .xclk_freq_hz = 20000000,
+        .ledc_timer   = LEDC_TIMER_0,
+        .ledc_channel = LEDC_CHANNEL_0,
+
+        .pixel_format = PIXFORMAT_JPEG,
+        .frame_size   = FRAMESIZE_VGA,      // 640x480
+        .jpeg_quality = 10,                 // 10 = tốt, nhỏ vừa
+        .fb_count     = 2,
+        .grab_mode    = CAMERA_GRAB_LATEST,
+        .fb_location  = CAMERA_FB_IN_PSRAM,
+    };
+
+    esp_err_t err = esp_camera_init(&cfg);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize task manager: %s", esp_err_to_name(err));
-        led_status_set_rgb(48, 0, 0);
-        return;
+        ESP_LOGE(TAG, "Camera init FAIL: 0x%x", err);
+        return err;
     }
 
-    // Ready - show white LED
-    led_status_white();
-    ESP_LOGI(TAG, "========== SYSTEM READY ==========");
-    ESP_LOGI(TAG, "Tasks: camera, uploader, mqtt, health");
-    ESP_LOGI(TAG, "HTTP server: port 8080");
-    ESP_LOGI(TAG, "MQTT: %s", s_has_token ? "enabled" : "disabled (no token)");
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s) return ESP_FAIL;
+
+    // ════════════════════════════════════════════════════
+    // CHỐNG MOTION BLUR: tắt AEC, set shutter thủ công
+    // ════════════════════════════════════════════════════
+    s->set_exposure_ctrl(s, 0);     // TẮT auto exposure
+    s->set_aec2(s, 0);              // TẮT AEC algorithm
+    s->set_aec_value(s, AEC_VALUE); // Shutter thủ công - THẤP = nhanh = ít blur
+
+    s->set_gain_ctrl(s, 0);         // TẮT auto gain
+    s->set_agc_gain(s, AGC_GAIN);   // Gain thủ công - bù sáng cho shutter nhanh
+    s->set_gainceiling(s, GAINCEILING_8X); // ceiling cao để gain đủ
+
+    // AWB vẫn bật để màu sắc đúng
+    s->set_whitebal(s, 1);
+    s->set_awb_gain(s, 1);
+    s->set_wb_mode(s, 0);           // auto WB
+
+    // Image quality
+    s->set_brightness(s, 1);        // +1 bù cho shutter nhanh
+    s->set_contrast(s, 2);          // tăng contrast giúp OCR
+    s->set_saturation(s, 0);
+    s->set_sharpness(s, 2);         // max
+    s->set_denoise(s, 1);
+    s->set_special_effect(s, 0);
+
+    s->set_lenc(s, 1);
+    s->set_bpc(s, 1);
+    s->set_wpc(s, 1);
+    s->set_raw_gma(s, 1);
+
+    s->set_hmirror(s, 1);
+    s->set_vflip(s, 0);
+    s->set_framesize(s, FRAMESIZE_VGA);
+
+    ESP_LOGI(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    ESP_LOGI(TAG, "Anti-blur mode:");
+    ESP_LOGI(TAG, "  AEC OFF, aec_value = %d", AEC_VALUE);
+    ESP_LOGI(TAG, "  AGC OFF, agc_gain  = %d", AGC_GAIN);
+    ESP_LOGI(TAG, "Chỉnh nếu cần:");
+    ESP_LOGI(TAG, "  Tối  → tăng AGC_GAIN (max 30)");
+    ESP_LOGI(TAG, "  Nhòe → giảm AEC_VALUE");
+    ESP_LOGI(TAG, "  Quá sáng → giảm AGC_GAIN");
+    ESP_LOGI(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    return ESP_OK;
+}
+
+// ── Main ────────────────────────────────────────────────────
+
+void app_main(void) {
+    ESP_LOGI(TAG, "START - Anti Motion Blur Mode");
+
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase(); nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+    if (init_camera() != ESP_OK) return;
+    init_wifi();
 }

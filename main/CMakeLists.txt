@@ -1,29 +1,18 @@
 idf_component_register(
     SRCS
         "main.c"
-        "task_manager.c"
-        "camera_task.c"
-        "uploader_task.c"
-        "health_task.c"
-        "goouuu_camera.c"
-        "led_strip_encoder.c"
-        "app_config.c"
-        "led_status.c"
-        "wifi_manager.c"
-        "provisioning.c"
-        "button_task.c"
-        "tb_provisioning.c"
-        "mqtt_app.c"
     INCLUDE_DIRS "." "../include"
     REQUIRES
+        esp_http_server
+        esp_wifi
+        nvs_flash
+        esp_timer
+        esp_psram
         esp_driver_cam
         driver
-        nvs_flash
         mqtt
         esp_https_ota
-        esp_psram
         json
         esp_http_client
-        esp_http_server
         mbedtls
 )
